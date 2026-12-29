@@ -1,15 +1,12 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
-	<PropertyGroup>
-		<TargetFramework>net10.0-windows7.0</TargetFramework>
-		<ImplicitUsings>enable</ImplicitUsings>
-		<Nullable>enable</Nullable>
-		<Platforms>x64</Platforms>
-		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-		<CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
-		<Version>1.2.2</Version>
-	</PropertyGroup>
-
-	<ItemGroup>
-		<PackageReference Include="ECommons" Version="3.1.0.25" />
-	</ItemGroup>
+  <PropertyGroup>
+    <AssemblyVersion>1.2.2.0</AssemblyVersion>
+    <FileVersion>$(AssemblyVersion)</FileVersion>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\RetainerInventoryPrice.Core\RetainerInventoryPrice.Core.csproj" />
+    <EmbeddedResource Include="..\CHANGELOG.md" LogicalName="CHANGELOG.md" />
+    <EmbeddedResource Include="discord.png" LogicalName="discord.png" />
+  </ItemGroup>
 </Project>

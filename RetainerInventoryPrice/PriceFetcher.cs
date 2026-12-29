@@ -1,131 +1,133 @@
-using ECommons.DalamudServices;
-using Lumina.Excel.Sheets;
-using Newtonsoft.Json.Linq;
+using System.Net;
+using RetainerInventoryPrice.Core;
 
 namespace RetainerInventoryPrice;
 
-public class PriceFetcher
+internal sealed class PriceFetcher(Configuration config) : IDisposable
 {
-    private static readonly TimeSpan CacheExpiry = TimeSpan.FromHours(24);
-
-    private readonly HttpClient _http = new(new SocketsHttpHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(30) };
+    private const int ItemsPerRequest = 100;
+    private static readonly TimeSpan PriceLifetime = TimeSpan.FromHours(24);
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan DelayBetweenRequests = TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan InitialBackoff = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan MaxBackoff = TimeSpan.FromHours(1);
 
-    private bool _isFetching = false;
-    private DateTime _nextFetchAllowed = DateTime.MinValue;
-    private TimeSpan _backoff = InitialBackoff;
+    private readonly HttpClient http = new(new SocketsHttpHandler { UseProxy = false, AutomaticDecompression = DecompressionMethods.All }) { Timeout = RequestTimeout };
+    private readonly CancellationTokenSource unload = new();
+    private TimeSpan backoff = InitialBackoff;
+    private DateTime refreshRequested = DateTime.MinValue;
 
-    public void FetchPrices(IEnumerable<uint> itemIds)
+    public bool IsFetching { get; private set; }
+
+    public DateTime NextFetchAllowed { get; private set; } = DateTime.MinValue;
+
+    public void Dispose()
     {
-        if (_isFetching || DateTime.UtcNow < _nextFetchAllowed) return;
-
-        List<uint> toFetch;
-        lock (Plugin.Instance.Configuration.Lock)
-        {
-            toFetch = [.. itemIds.Where(NeedsRefetch).Distinct()];
-        }
-
-        if (toFetch.Count > 0)
-            _ = FetchAsync(toFetch);
+        this.unload.Cancel();
+        this.http.Dispose();
+        this.unload.Dispose();
     }
 
-    private static bool NeedsRefetch(uint id)
+    public void RefreshAll()
     {
-        var config = Plugin.Instance.Configuration;
-        if (!config.PriceCache.ContainsKey(id) || !config.DcPriceCache.ContainsKey(id))
-            return true;
-        if (!config.PriceCacheTimestamps.TryGetValue(id, out var ts))
-            return true;
-        return DateTime.UtcNow - ts > CacheExpiry;
+        this.refreshRequested = DateTime.UtcNow;
+        this.NextFetchAllowed = DateTime.MinValue;
+        this.FetchMissing();
     }
 
-    private async Task FetchAsync(List<uint> itemIds)
+    public void FetchMissing()
     {
-        _isFetching = true;
+        if (this.IsFetching || DateTime.UtcNow < this.NextFetchAllowed)
+            return;
+
+        // Retainers can only sell on the home world, so its prices apply even while visiting another.
+        if (Services.PlayerState.HomeWorld.ValueNullable is not { } world || world.DataCenter.ValueNullable is not { } dataCenter)
+            return;
+
+        uint[] missing;
+        lock (config.DataLock)
+            missing = [.. config.OwnedItemIds().Where(id => this.NeedsPrice(id, world.RowId))];
+
+        if (missing.Length > 0)
+            _ = this.FetchAsync(missing, world.RowId, world.Name.ToString(), dataCenter.Name.ToString());
+    }
+
+    private bool NeedsPrice(uint id, uint homeWorld) =>
+        !config.Prices.TryGetValue(id, out var price)
+        || price.HomeWorld != homeWorld
+        || price.Fetched < this.refreshRequested
+        || DateTime.UtcNow - price.Fetched > PriceLifetime;
+
+    private async Task FetchAsync(uint[] itemIds, uint homeWorld, string world, string dataCenter)
+    {
+        this.IsFetching = true;
+        var cancel = this.unload.Token;
         try
         {
-            var worldRowId = Svc.PlayerState?.CurrentWorld.RowId ?? 74;
-            var worldRow = Svc.Data.GetExcelSheet<World>()?.GetRowOrDefault(worldRowId);
-            var worldIdentifier = worldRow?.Name.ToString() is { Length: > 0 } wn ? wn : worldRowId.ToString();
-            var dcIdentifier = worldRow?.DataCenter.Value.Name.ToString() is { Length: > 0 } dc ? dc : worldIdentifier;
-
-            foreach (var chunk in itemIds.Chunk(50))
+            Diagnostics.Event($"fetching {itemIds.Length} prices for {world} and {dataCenter}");
+            foreach (var chunk in itemIds.Chunk(ItemsPerRequest))
             {
-                var ids = string.Join(",", chunk);
-                await Task.WhenAll(
-                    FetchChunkIntoCache($"https://universalis.app/api/v2/{worldIdentifier}/{ids}", Plugin.Instance.Configuration.PriceCache),
-                    FetchChunkIntoCache($"https://universalis.app/api/v2/{dcIdentifier}/{ids}", Plugin.Instance.Configuration.DcPriceCache)
-                );
-
-                var now = DateTime.UtcNow;
-                lock (Plugin.Instance.Configuration.Lock)
-                {
-                    foreach (var id in chunk)
-                        Plugin.Instance.Configuration.PriceCacheTimestamps[id] = now;
-                }
-
-                await Task.Delay(100);
+                var prices = await Task.WhenAll(this.FetchChunk(world, chunk, cancel), this.FetchChunk(dataCenter, chunk, cancel)).ConfigureAwait(false);
+                cancel.ThrowIfCancellationRequested();
+                this.Store(chunk, homeWorld, prices[0], prices[1]);
+                await Task.Delay(DelayBetweenRequests, cancel).ConfigureAwait(false);
             }
 
-            _backoff = InitialBackoff;
-            Plugin.Instance.Configuration.Save();
-            Svc.Log.Debug($"Fetch complete: {Plugin.Instance.Configuration.PriceCache.Count} world, {Plugin.Instance.Configuration.DcPriceCache.Count} DC items cached.");
+            this.backoff = InitialBackoff;
+            Diagnostics.Event("fetch complete");
         }
-        catch (Exception ex)
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
         {
-            // Universalis outages last hours, not minutes. Back off further after each failure
-            // (5 min, 10, 20, 40, then hourly) so a bad evening does not mean an error every
-            // five minutes; a successful fetch resets the delay.
-            _nextFetchAllowed = DateTime.UtcNow + _backoff;
-            Svc.Log.Warning($"Universalis fetch failed, retrying in {_backoff.TotalMinutes:0} min: {ex.Message}");
-            _backoff = TimeSpan.FromTicks(Math.Min(_backoff.Ticks * 2, MaxBackoff.Ticks));
+        }
+        catch (Exception e)
+        {
+            this.NextFetchAllowed = DateTime.UtcNow + this.backoff;
+            Services.Log.Warning($"Universalis fetch failed, retrying in {this.backoff.TotalMinutes:0} min: {e.Message}");
+            Diagnostics.Event($"fetch failed, retry after {this.NextFetchAllowed:HH:mm:ss} UTC: {e}");
+            this.backoff = this.backoff * 2 < MaxBackoff ? this.backoff * 2 : MaxBackoff;
         }
         finally
         {
-            _isFetching = false;
+            this.IsFetching = false;
         }
     }
 
-    private async Task FetchChunkIntoCache(string url, Dictionary<uint, long> cache)
+    private static SavedPrice ToPrice(DateTime fetched, uint homeWorld, ItemMarkets world, ItemMarkets dataCenter) => new()
     {
-        Svc.Log.Debug($"Fetching: {url}");
+        Fetched = fetched,
+        HomeWorld = homeWorld,
+        World = world.Normal.FairPrice(dataCenter.Normal.TypicalSale),
+        WorldHq = world.HighQuality.FairPrice(dataCenter.HighQuality.TypicalSale),
+        Dc = dataCenter.Normal.FairPrice(world.Normal.TypicalSale),
+        DcHq = dataCenter.HighQuality.FairPrice(world.HighQuality.TypicalSale),
+    };
+
+    private void Store(uint[] itemIds, uint homeWorld, Dictionary<uint, ItemMarkets> world, Dictionary<uint, ItemMarkets> dataCenter)
+    {
+        var now = DateTime.UtcNow;
+        lock (config.DataLock)
+        {
+            foreach (var id in itemIds)
+                config.Prices[id] = ToPrice(now, homeWorld, world[id], dataCenter[id]);
+        }
+
+        config.Save();
+    }
+
+    private async Task<Dictionary<uint, ItemMarkets>> FetchChunk(string worldOrDataCenter, uint[] itemIds, CancellationToken cancel)
+    {
+        var url = UniversalisPrices.BuildUrl(worldOrDataCenter, itemIds);
         string response;
         try
         {
-            response = await _http.GetStringAsync(url);
+            response = await this.http.GetStringAsync(url, cancel).ConfigureAwait(false);
         }
-        catch (TaskCanceledException)
+        catch (TaskCanceledException) when (!cancel.IsCancellationRequested)
         {
-            Svc.Log.Warning($"Timeout on first attempt, retrying: {url}");
-            response = await _http.GetStringAsync(url);
+            Diagnostics.Event($"timeout, trying once more: {url}");
+            response = await this.http.GetStringAsync(url, cancel).ConfigureAwait(false);
         }
 
-        var json = JObject.Parse(response);
-
-        lock (Plugin.Instance.Configuration.Lock)
-        {
-            if (json["items"] is JObject items)
-            {
-                foreach (var prop in items.Properties())
-                {
-                    if (uint.TryParse(prop.Name, out var id))
-                        cache[id] = prop.Value["minPrice"]?.Value<long>() ?? 0;
-                }
-
-                if (json["unresolvedItems"] is JArray unresolved)
-                {
-                    foreach (var token in unresolved)
-                    {
-                        if (token.Type == JTokenType.Integer)
-                            cache[(uint)token.Value<long>()] = 0;
-                    }
-                }
-            }
-            else if (json["itemID"]?.Value<uint>() is uint singleId)
-            {
-                cache[singleId] = json["minPrice"]?.Value<long>() ?? 0;
-            }
-        }
+        return UniversalisPrices.Parse(response, itemIds);
     }
 }

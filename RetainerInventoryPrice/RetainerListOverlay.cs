@@ -1,82 +1,98 @@
-﻿using Dalamud.Bindings.ImGui;
-using ECommons.DalamudServices;
-using FFXIVClientStructs.FFXIV.Client.Game;
-using FFXIVClientStructs.FFXIV.Component.GUI;
 using System.Numerics;
+using Dalamud.Bindings.ImGui;
+using Dalamud.Game.Addon.Lifecycle;
+using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
+using Dalamud.Game.Text;
+using Dalamud.Interface.Utility;
+using RetainerInventoryPrice.Windows;
 
 namespace RetainerInventoryPrice;
 
-public unsafe class RetainerListOverlay : IDisposable
+internal sealed class RetainerListOverlay : IDisposable
 {
-    private const float _startYOffset = 80f;
-    private const float _rowHeight = 22f;
-    private const float _columnXOffset = 160f;
+    private readonly Configuration config;
+    private readonly Valuation valuation;
+    private readonly List<RetainerListRow> rows = [];
+    private readonly Dictionary<ulong, string> labels = [];
+    private int labelsRevision = -1;
 
-    public RetainerListOverlay()
+    public RetainerListOverlay(Configuration config, Valuation valuation)
     {
-        Svc.PluginInterface.UiBuilder.Draw += Draw;
+        this.config = config;
+        this.valuation = valuation;
+        Services.AddonLifecycle.RegisterListener(AddonEvent.PostSetup, RetainerListReader.AddonName, this.OnOpened);
+        Services.AddonLifecycle.RegisterListener(AddonEvent.PreFinalize, RetainerListReader.AddonName, this.OnClosed);
+        Services.Framework.RunOnFrameworkThread(() => this.SetShown(RetainerListReader.Exists));
     }
+
+    public bool Shown { get; private set; }
+
+    public IReadOnlyList<RetainerListRow> Rows => this.rows;
+
+    public IReadOnlyDictionary<ulong, string> Labels => this.labels;
 
     public void Dispose()
     {
-        Svc.PluginInterface.UiBuilder.Draw -= Draw;
+        this.SetShown(false);
+        Services.AddonLifecycle.UnregisterListener(this.OnOpened, this.OnClosed);
+    }
 
-        GC.SuppressFinalize(this);
+    private static void DrawLabel(ImDrawListPtr draw, Vector2 rightCenter, float fontSize, string label)
+    {
+        var font = ImGui.GetFont();
+        var size = ImGui.CalcTextSize(label) * (fontSize / ImGui.GetFontSize());
+        var position = rightCenter - new Vector2(size.X, size.Y / 2);
+        draw.AddText(font, fontSize, position + Vector2.One, ImGui.GetColorU32(Theme.Background), label);
+        draw.AddText(font, fontSize, position, ImGui.GetColorU32(Theme.Amber), label);
+    }
+
+    private void OnOpened(AddonEvent type, AddonArgs args) => this.SetShown(true);
+
+    private void OnClosed(AddonEvent type, AddonArgs args) => this.SetShown(false);
+
+    private void SetShown(bool shown)
+    {
+        if (shown == this.Shown)
+            return;
+
+        this.Shown = shown;
+        Diagnostics.Event($"retainer list open={shown}, rows drawn before={this.rows.Count}");
+        this.rows.Clear();
+        if (shown)
+            Services.PluginInterface.UiBuilder.Draw += this.Draw;
+        else
+            Services.PluginInterface.UiBuilder.Draw -= this.Draw;
     }
 
     private void Draw()
     {
-        var addonRaw = Svc.GameGui.GetAddonByName("RetainerList");
-        var addonPtr = (nint)addonRaw;
+        RetainerListReader.ReadRows(this.rows);
+        if (this.rows.Count == 0)
+            return;
 
-        if (addonPtr == nint.Zero) return;
-
-        var addon = (AtkUnitBase*)addonPtr;
-
-        if (addon == null || !addon->IsVisible || addon->Scale <= 0) return;
-
-        var manager = RetainerManager.Instance();
-        if (manager == null) return;
-
-        int activeRow = 0;
-        for (int i = 0; i < 10; i++)
+        this.RefreshLabels();
+        var viewport = ImGuiHelpers.MainViewport;
+        var draw = ImGui.GetBackgroundDrawList(viewport);
+        foreach (var row in this.rows)
         {
-            var retainer = manager->Retainers[i];
-            if (retainer.RetainerId == 0) continue;
-
-            long totalValue = Plugin.Instance.GetRetainerValue(retainer.RetainerId);
-
-            if (totalValue > 0)
-            {
-                var pos = new Vector2(
-                    addon->X + (_columnXOffset * addon->Scale),
-                    addon->Y + ((_startYOffset + (activeRow * _rowHeight)) * addon->Scale)
-                );
-
-                DrawOverlayText(retainer.RetainerId, pos, addon->Scale, $"{totalValue:N0} G");
-            }
-            activeRow++;
+            if (this.labels.TryGetValue(row.RetainerId, out var label))
+                DrawLabel(draw, viewport.Pos + row.NameRightCenter, row.FontSize, label);
         }
     }
 
-    private static void DrawOverlayText(ulong id, Vector2 pos, float scale, string text)
+    private void RefreshLabels()
     {
-        ImGui.SetNextWindowPos(pos);
-        ImGui.SetNextWindowSize(new Vector2(220 * scale, 0));
-        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        var revision = this.config.Revision;
+        if (this.labelsRevision == revision)
+            return;
 
-        if (ImGui.Begin($"RetOverlay_{id}", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoInputs | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoScrollbar | ImGuiWindowFlags.NoBringToFrontOnFocus))
+        this.labelsRevision = revision;
+        this.labels.Clear();
+        foreach (var (id, items) in this.config.RetainerInventories)
         {
-            ImGui.SetWindowFontScale(scale);
-
-            ImGui.SetCursorPos(new Vector2(1 * scale, 1 * scale));
-            ImGui.TextColored(new Vector4(0, 0, 0, 1), text);
-
-            ImGui.SetCursorPos(Vector2.Zero);
-            ImGui.TextColored(new Vector4(0.95f, 0.95f, 0.95f, 1f), text);
-
-            ImGui.End();
+            var worth = this.valuation.Of(items).World;
+            if (worth > 0)
+                this.labels[id] = $"{worth:N0}{SeIconChar.Gil.ToIconString()}";
         }
-        ImGui.PopStyleVar();
     }
 }

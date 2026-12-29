@@ -1,104 +1,147 @@
 using Dalamud.Configuration;
 using Dalamud.Plugin;
-using ECommons.DalamudServices;
-using Newtonsoft.Json;
 
 namespace RetainerInventoryPrice;
 
-[Serializable]
-public class Configuration : IPluginConfiguration, IDisposable
+// The saved file stores the full type names, so moving or renaming a type in this file loses players' data.
+public sealed class Configuration : IPluginConfiguration, IDisposable
 {
-    private static readonly TimeSpan SaveDelay = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan SaveDelay = TimeSpan.FromSeconds(30);
+
+    private readonly Lock saveGate = new();
+    private Timer? saveTimer;
+    private int dirty;
+    private int revision;
 
     public int Version { get; set; } = 1;
+
     public Dictionary<ulong, List<SavedItem>> RetainerInventories { get; set; } = [];
-    public Dictionary<uint, long> PriceCache { get; set; } = [];
-    public Dictionary<uint, long> DcPriceCache { get; set; } = [];
-    public Dictionary<uint, DateTime> PriceCacheTimestamps { get; set; } = [];
+
     public Dictionary<ulong, string> RetainerNames { get; set; } = [];
+
     public List<SavedItem> PlayerBags { get; set; } = [];
+
     public List<SavedItem> PlayerCrystals { get; set; } = [];
+
+    public Dictionary<uint, SavedPrice> Prices { get; set; } = [];
+
     public List<NetWorthSnapshot> NetWorthHistory { get; set; } = [];
 
-    [NonSerialized]
-    private IDalamudPluginInterface? _pluginInterface;
+    public bool DebugTrace { get; set; }
 
-    [NonSerialized]
-    private readonly object _saveGate = new();
+    public string? LastSeenVersion { get; set; }
 
-    [NonSerialized]
-    private Timer? _saveTimer;
+    public bool DiscordNoticeDismissed { get; set; }
 
-    [NonSerialized]
-    private int _dirty;
+    public bool ShowHeaderLinks { get; set; } = true;
 
-    [JsonIgnore]
-    public readonly object Lock = new();
+    internal Lock DataLock { get; } = new();
 
-    public static Configuration Get(IDalamudPluginInterface pluginInterface)
-    {
-        var config = pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
-        config._pluginInterface = pluginInterface;
-        return config;
-    }
+    internal int Revision => Volatile.Read(ref this.revision);
 
-    /// <summary>
-    /// Marks the configuration as changed and writes it to disk two seconds later on a
-    /// thread-pool thread. A burst of changes writes once, and the game thread never waits
-    /// on file I/O. Call <see cref="Flush"/> before unloading so nothing is lost.
-    /// </summary>
+    public static Configuration Load(IDalamudPluginInterface pluginInterface) =>
+        pluginInterface.GetPluginConfig() as Configuration ?? new Configuration();
+
     public void Save()
     {
-        Interlocked.Exchange(ref _dirty, 1);
-        lock (_saveGate)
-        {
-            _saveTimer ??= new Timer(_ => Flush(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-            _saveTimer.Change(SaveDelay, Timeout.InfiniteTimeSpan);
-        }
-    }
+        Interlocked.Increment(ref this.revision);
+        if (Interlocked.Exchange(ref this.dirty, 1) == 1)
+            return;
 
-    /// <summary>Writes to disk now if there are unsaved changes. Safe to call from any thread.</summary>
-    public void Flush()
-    {
-        if (Interlocked.Exchange(ref _dirty, 0) == 0) return;
-
-        try
+        lock (this.saveGate)
         {
-            lock (Lock)
-                _pluginInterface?.SavePluginConfig(this);
-        }
-        catch (Exception ex)
-        {
-            Svc.Log.Warning($"Configuration save failed, retrying: {ex.Message}");
-            Save();
+            this.saveTimer ??= new Timer(_ => this.Flush());
+            this.saveTimer.Change(SaveDelay, Timeout.InfiniteTimeSpan);
         }
     }
 
     public void Dispose()
     {
-        lock (_saveGate)
+        lock (this.saveGate)
         {
-            _saveTimer?.Dispose();
-            _saveTimer = null;
+            this.saveTimer?.Dispose();
+            this.saveTimer = null;
         }
 
-        Flush();
+        this.Flush();
+    }
+
+    internal void Forget(ulong retainerId)
+    {
+        lock (this.DataLock)
+        {
+            this.RetainerInventories.Remove(retainerId);
+            this.RetainerNames.Remove(retainerId);
+        }
+
+        this.Save();
+    }
+
+    internal HashSet<uint> OwnedItemIds() =>
+        this.RetainerInventories.Values.Append(this.PlayerBags).Append(this.PlayerCrystals)
+            .SelectMany(items => items)
+            .Select(item => item.ItemId)
+            .ToHashSet();
+
+    private Configuration Snapshot()
+    {
+        lock (this.DataLock)
+        {
+            var copy = (Configuration)this.MemberwiseClone();
+            copy.RetainerInventories = new(this.RetainerInventories);
+            copy.RetainerNames = new(this.RetainerNames);
+            copy.Prices = new(this.Prices);
+            copy.NetWorthHistory = [.. this.NetWorthHistory];
+            return copy;
+        }
+    }
+
+    private void Flush()
+    {
+        if (Interlocked.Exchange(ref this.dirty, 0) == 0)
+            return;
+
+        try
+        {
+            Services.PluginInterface.SavePluginConfig(this.Snapshot());
+        }
+        catch (Exception e)
+        {
+            Diagnostics.Error(e, "saving the configuration, retrying");
+            this.Save();
+        }
     }
 }
 
-[Serializable]
-public class SavedItem
+public record struct SavedItem
 {
     public uint ItemId { get; set; }
+
     public int Quantity { get; set; }
+
     public bool IsHq { get; set; }
-    public string Name { get; set; } = "";
 }
 
-[Serializable]
-public class NetWorthSnapshot
+public record struct SavedPrice
+{
+    public DateTime Fetched { get; set; }
+
+    public uint HomeWorld { get; set; }
+
+    public long World { get; set; }
+
+    public long WorldHq { get; set; }
+
+    public long Dc { get; set; }
+
+    public long DcHq { get; set; }
+}
+
+public sealed class NetWorthSnapshot
 {
     public DateTime Timestamp { get; set; }
+
     public long WorldTotal { get; set; }
+
     public long DcTotal { get; set; }
 }

@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="RetainerInventoryPrice.Core/RetainerInventoryPrice.Core.csproj" />
+  <Project Path="RetainerInventoryPrice.Tests/RetainerInventoryPrice.Tests.csproj" />
+  <Project Path="RetainerInventoryPrice/RetainerInventoryPrice.csproj" />
+</Solution>

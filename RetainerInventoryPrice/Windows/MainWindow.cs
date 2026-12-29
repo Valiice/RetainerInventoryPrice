@@ -1,301 +1,231 @@
+using System.Numerics;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Textures;
+using Dalamud.Interface.Utility;
+using Dalamud.Interface.Utility.Raii;
 using Dalamud.Interface.Windowing;
-using Lumina.Excel.Sheets;
-using System.Numerics;
 
 namespace RetainerInventoryPrice.Windows;
 
-public class MainWindow : Window
+internal sealed class MainWindow : Window
 {
-    public MainWindow() : base("Retainer Inventory Price")
+    private const string Title = "RETAINER PRICES";
+    private const int MaxPlacesShown = 12;
+    private const float AmountWidth = 95;
+    private const float HistoryWorldEdge = 0.65f;
+
+    private static readonly Vector2 StartSize = new(480, 560);
+    private static readonly Vector2 MinSize = new(420, 320);
+    private static readonly string TraceTooltip = $"Records what the plugin sees and decides, for troubleshooting.{Environment.NewLine}{Diagnostics.TracePath}";
+
+    private readonly Configuration config;
+    private readonly PriceView view;
+    private readonly PriceFetcher prices;
+    private bool showSettings;
+
+    public MainWindow(Configuration config, PriceView view, PriceFetcher prices)
+        : base("Retainer Inventory Price###RetainerInventoryPriceMain", ImGuiWindowFlags.NoTitleBar | ImGuiWindowFlags.NoScrollbar)
     {
-        Size = new Vector2(800, 500);
-        SizeCondition = ImGuiCond.FirstUseEver;
+        this.config = config;
+        this.view = view;
+        this.prices = prices;
+        this.Size = StartSize;
+        this.SizeCondition = ImGuiCond.FirstUseEver;
+        this.SizeConstraints = new WindowSizeConstraints { MinimumSize = MinSize, MaximumSize = new Vector2(float.MaxValue) };
     }
+
+    public void ShowSettings()
+    {
+        this.showSettings = true;
+        this.IsOpen = true;
+    }
+
+    public override void PreDraw() => Theme.PushWindow();
+
+    public override void PostDraw() => Theme.PopWindow();
 
     public override void Draw()
     {
-        var config = Plugin.Instance.Configuration;
+        this.view.RefreshIfChanged();
+        var open = this.IsOpen;
+        if (Theme.Header(Title, ref open, "Hide. /retainerprice brings it back.", this.config.ShowHeaderLinks))
+            this.showSettings = !this.showSettings;
+        this.IsOpen = open;
 
-        long retainersTotal = config.RetainerInventories.Keys.Sum(id => Plugin.Instance.GetRetainerValue(id));
-        long retainersTotalDc = config.RetainerInventories.Keys.Sum(id => Plugin.Instance.GetRetainerValueDc(id));
-        long bagsTotal = Plugin.Instance.GetPlayerBagsValue();
-        long bagsTotalDc = Plugin.Instance.GetPlayerBagsValueDc();
-        long crystalsTotal = Plugin.Instance.GetPlayerCrystalsValue();
-        long crystalsTotalDc = Plugin.Instance.GetPlayerCrystalsValueDc();
-        long grandTotal = retainersTotal + bagsTotal + crystalsTotal;
-        long grandTotalDc = retainersTotalDc + bagsTotalDc + crystalsTotalDc;
+        if (this.showSettings)
+            this.DrawSettings();
 
-        if (ImGui.BeginTabBar("MainTabs"))
+        if (!this.config.DiscordNoticeDismissed)
         {
-            if (ImGui.BeginTabItem("Retainers"))
-            {
-                DrawRetainersTab(config, retainersTotal, retainersTotalDc);
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Character"))
-            {
-                DrawCharacterTab(config, bagsTotal, bagsTotalDc, crystalsTotal, crystalsTotalDc);
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("History"))
-            {
-                DrawHistoryTab(config);
-                ImGui.EndTabItem();
-            }
-
-            ImGui.EndTabBar();
+            DiscordNotice.Draw(
+                this.config,
+                "We now have a Discord!",
+                "Help, ideas and release news for all of Vali's plugins.",
+                "Join",
+                ImGui.GetContentRegionAvail().X,
+                markNew: false);
         }
 
-        ImGui.Separator();
-        ImGui.Spacing();
-        ImGui.TextColored(new Vector4(1, 0.8f, 0, 1), $"Grand Total — World: {grandTotal:N0} gil");
-        ImGui.SameLine();
-        ImGui.TextColored(new Vector4(0.6f, 1f, 0.6f, 1), $"| DC: {grandTotalDc:N0} gil");
-        ImGui.SameLine();
-        ImGui.TextDisabled($"({config.PriceCache.Count} cached)");
-        if (ImGui.Button("Clear Price Cache"))
-        {
-            lock (config.Lock)
-            {
-                config.PriceCache.Clear();
-                config.DcPriceCache.Clear();
-                config.PriceCacheTimestamps.Clear();
-            }
-            config.Save();
-            Plugin.Instance.PlayerScanner.ScanNow();
-        }
+        this.DrawPlaces();
+        if (this.config.RetainerInventories.Count == 0)
+            ImGui.TextColored(Theme.Amber, "Open each retainer at a summoning bell once to add their items.");
+
+        ImGuiHelpers.ScaledDummy(4);
+        this.DrawDetails();
     }
 
-    private static void DrawRetainersTab(Configuration config, long retainersTotal, long retainersTotalDc)
+    private static void TextRight(string text, Vector4 color)
     {
-        ImGui.TextWrapped("Open your retainers one by one to scan their inventories.");
-        ImGui.Separator();
-
-        DrawRetainerListHeader();
-        ImGui.Separator();
-
-        foreach (var (id, items) in config.RetainerInventories)
-        {
-            var name = config.RetainerNames.TryGetValue(id, out var n) ? n : $"{id:X}";
-            DrawRetainerRow(id, name, items.Count,
-                Plugin.Instance.GetRetainerValue(id),
-                Plugin.Instance.GetRetainerValueDc(id),
-                items);
-            ImGui.Separator();
-        }
-
-        ImGui.Spacing();
-        ImGui.TextColored(new Vector4(0.6f, 0.9f, 1f, 1f), $"Retainers Subtotal — World: {retainersTotal:N0} gil");
-        ImGui.SameLine();
-        ImGui.TextColored(new Vector4(0.6f, 1f, 0.6f, 1f), $"| DC: {retainersTotalDc:N0} gil");
+        ImGui.SetCursorPosX(ImGui.GetCursorPosX() + Math.Max(0, ImGui.GetContentRegionAvail().X - ImGui.CalcTextSize(text).X));
+        ImGui.TextColored(color, text);
     }
 
-    private static void DrawCharacterTab(Configuration config, long bagsTotal, long bagsTotalDc, long crystalsTotal, long crystalsTotalDc)
+    private static void DrawItem(ItemRow row)
     {
-        if (ImGui.Button("Scan Now"))
-            Plugin.Instance.PlayerScanner.ScanNow();
-        ImGui.SameLine();
-        ImGui.TextDisabled("Scans automatically every 3 seconds");
+        var spacing = ImGui.GetStyle().ItemSpacing;
+        var line = ImGui.GetTextLineHeight() + spacing.Y;
+        var iconSize = ItemHeight();
+        var start = ImGui.GetCursorPos();
+        var textX = start.X + iconSize + spacing.X;
 
-        ImGui.Spacing();
-
-        if (ImGui.BeginTabBar("CharacterTabs"))
-        {
-            if (ImGui.BeginTabItem("Bags"))
-            {
-                ImGui.Spacing();
-                ImGui.Text($"{config.PlayerBags.Count} items");
-                ImGui.SameLine();
-                ImGui.TextColored(new Vector4(0.6f, 0.9f, 1f, 1f), $"World: {bagsTotal:N0} gil");
-                ImGui.SameLine();
-                ImGui.TextColored(new Vector4(0.6f, 1f, 0.6f, 1f), $"| DC: {bagsTotalDc:N0} gil");
-                ImGui.Spacing();
-                DrawItemsTable("PlayerBags", config.PlayerBags);
-                ImGui.EndTabItem();
-            }
-
-            if (ImGui.BeginTabItem("Crystals"))
-            {
-                ImGui.Spacing();
-                ImGui.Text($"{config.PlayerCrystals.Count} items");
-                ImGui.SameLine();
-                ImGui.TextColored(new Vector4(0.6f, 0.9f, 1f, 1f), $"World: {crystalsTotal:N0} gil");
-                ImGui.SameLine();
-                ImGui.TextColored(new Vector4(0.6f, 1f, 0.6f, 1f), $"| DC: {crystalsTotalDc:N0} gil");
-                ImGui.Spacing();
-                DrawItemsTable("PlayerCrystals", config.PlayerCrystals);
-                ImGui.EndTabItem();
-            }
-
-            ImGui.EndTabBar();
-        }
+        var icon = Services.TextureProvider.GetFromGameIcon(new GameIconLookup(row.Icon, itemHq: row.Hq)).GetWrapOrEmpty();
+        ImGui.Image(icon.Handle, new Vector2(iconSize));
+        ImGui.SetCursorPos(start with { X = textX });
+        ImGui.TextColored(Theme.Bright, row.Name);
+        ImGui.SetCursorPos(start);
+        TextRight(row.Total.World, Theme.Amber);
+        ImGui.SetCursorPos(new Vector2(textX, start.Y + line));
+        ImGui.TextColored(Theme.Muted, row.Detail);
+        ImGui.SetCursorPos(start with { Y = start.Y + line });
+        TextRight(row.Total.DataCenter, Theme.Green);
+        ImGui.SetCursorPos(start);
+        ImGui.Dummy(new Vector2(1, iconSize));
     }
 
-    private static void DrawHistoryTab(Configuration config)
+    private static float ItemHeight() => (ImGui.GetTextLineHeight() * 2) + ImGui.GetStyle().ItemSpacing.Y;
+
+    private static void DrawSnapshot(HistoryRow row)
     {
-        ImGui.Spacing();
+        var start = ImGui.GetCursorPos();
+        var width = ImGui.GetContentRegionAvail().X;
+        ImGui.TextColored(Theme.Muted, row.Time);
+        ImGui.SetCursorPos(start with { X = start.X + (width * HistoryWorldEdge) - ImGui.CalcTextSize(row.Total.World).X });
+        ImGui.TextColored(Theme.Amber, row.Total.World);
+        ImGui.SetCursorPos(start);
+        TextRight(row.Total.DataCenter, Theme.Green);
+    }
 
-        List<NetWorthSnapshot> history;
-        lock (config.Lock)
-            history = [.. config.NetWorthHistory];
+    private static void DrawColumnTitles()
+    {
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        ImGui.TableNextColumn();
+        DrawAmountTitle("World", "Cheapest listing on your home world.\nIf it asks far more than the item sells for, the usual sale price counts.");
+        DrawAmountTitle("Data centre", "Cheapest listing on any world of your data centre.\nIf it asks far more than the item sells for, the usual sale price counts.");
+    }
 
-        if (history.Count == 0)
-        {
-            ImGui.TextDisabled("No snapshots yet. A snapshot is recorded every hour.");
+    private static void DrawAmountTitle(string title, string tooltip)
+    {
+        ImGui.TableNextColumn();
+        TextRight(title, Theme.Muted);
+        ShowTooltip(tooltip);
+    }
+
+    private static void ShowTooltip(string text)
+    {
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(text);
+    }
+
+    private void DrawPlaces()
+    {
+        using var colors = ImRaii.PushColor(ImGuiCol.Header, Theme.Track).Push(ImGuiCol.HeaderHovered, Theme.Hover).Push(ImGuiCol.HeaderActive, Theme.Pressed);
+        var rowHeight = ImGui.GetTextLineHeight() + (ImGui.GetStyle().CellPadding.Y * 2);
+        var height = rowHeight * (Math.Min(this.view.Places.Length, MaxPlacesShown) + 1);
+        using var table = ImRaii.Table("places", 4, ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.ScrollY, new Vector2(0, height));
+        if (!table)
             return;
-        }
 
-        ImGui.TextDisabled($"{history.Count} snapshots (up to 30 days)");
-        ImGui.Spacing();
-
-        if (ImGui.BeginTable("NetWorthHistory", 3,
-            ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.ScrollY,
-            new Vector2(0, 350)))
-        {
-            ImGui.TableSetupScrollFreeze(0, 1);
-            ImGui.TableSetupColumn("Time", ImGuiTableColumnFlags.WidthStretch);
-            ImGui.TableSetupColumn("World Total");
-            ImGui.TableSetupColumn("DC Total");
-            ImGui.TableHeadersRow();
-
-            for (int i = history.Count - 1; i >= 0; i--)
-            {
-                var snap = history[i];
-                ImGui.TableNextRow();
-                ImGui.TableNextColumn();
-                ImGui.Text(snap.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm"));
-                ImGui.TableNextColumn();
-                ImGui.TextColored(new Vector4(0.6f, 0.9f, 1f, 1f), $"{snap.WorldTotal:N0} gil");
-                ImGui.TableNextColumn();
-                ImGui.TextColored(new Vector4(0.6f, 1f, 0.6f, 1f), $"{snap.DcTotal:N0} gil");
-            }
-
-            ImGui.EndTable();
-        }
+        ImGui.TableSetupScrollFreeze(0, 1);
+        ImGui.TableSetupColumn("place", ImGuiTableColumnFlags.WidthStretch);
+        ImGui.TableSetupColumn("items");
+        ImGui.TableSetupColumn("world", ImGuiTableColumnFlags.WidthFixed, AmountWidth * ImGuiHelpers.GlobalScale);
+        ImGui.TableSetupColumn("dc", ImGuiTableColumnFlags.WidthFixed, AmountWidth * ImGuiHelpers.GlobalScale);
+        DrawColumnTitles();
+        foreach (var place in this.view.Places)
+            this.DrawPlace(place);
     }
 
-    private static void DrawRetainerListHeader()
+    private void DrawPlace(PlaceRow place)
     {
-        ImGui.Columns(4, "RetainerList", false);
-        ImGui.SetColumnWidth(0, 200);
-        ImGui.SetColumnWidth(1, 80);
-        ImGui.SetColumnWidth(2, 150);
-        ImGui.SetColumnWidth(3, 150);
-        ImGui.Text("Retainer Name");
-        ImGui.NextColumn();
-        ImGui.Text("Items");
-        ImGui.NextColumn();
-        ImGui.Text("World Value");
-        ImGui.NextColumn();
-        ImGui.Text("DC Value");
-        ImGui.NextColumn();
-        ImGui.Columns(1);
+        using var id = ImRaii.PushId(place.Key);
+        ImGui.TableNextRow();
+        ImGui.TableNextColumn();
+        using (ImRaii.PushColor(ImGuiCol.Text, Theme.Bright))
+        {
+            if (ImGui.Selectable(place.Name, place.Key == this.view.SelectedKey, ImGuiSelectableFlags.SpanAllColumns))
+                this.view.Select(place);
+        }
+
+        if (place.RetainerId is { } retainerId)
+            this.DrawForget(retainerId);
+
+        ImGui.TableNextColumn();
+        ImGui.TextColored(Theme.Muted, place.Count);
+        ImGui.TableNextColumn();
+        TextRight(place.Worth.World, Theme.Amber);
+        ImGui.TableNextColumn();
+        TextRight(place.Worth.DataCenter, Theme.Green);
     }
 
-    private static void DrawRetainerRow(ulong id, string name, int itemCount, long total, long totalDc, List<SavedItem> items)
+    private void DrawForget(ulong retainerId)
     {
-        ImGui.Columns(4, $"RetainerCols_{id}", false);
-        ImGui.SetColumnWidth(0, 200);
-        ImGui.SetColumnWidth(1, 80);
-        ImGui.SetColumnWidth(2, 150);
-        ImGui.SetColumnWidth(3, 150);
-        ImGui.AlignTextToFramePadding();
+        ShowTooltip("Right-click to forget this retainer.");
+        using var menu = ImRaii.ContextPopupItem("forget");
+        if (!menu)
+            return;
 
-        bool expanded = ImGui.TreeNode($"##{id}");
-        ImGui.SameLine();
-        ImGui.TextColored(new Vector4(0.5f, 1f, 0.5f, 1f), name);
-        ImGui.NextColumn();
-        ImGui.Text($"{itemCount}");
-        ImGui.NextColumn();
-        ImGui.Text($"{total:N0} gil");
-        ImGui.NextColumn();
-        ImGui.Text($"{totalDc:N0} gil");
-        ImGui.Columns(1);
-
-        if (expanded)
-        {
-            DrawItemsTable(id, items);
-            ImGui.TreePop();
-        }
+        if (ImGui.Selectable("Forget this retainer"))
+            this.config.Forget(retainerId);
     }
 
-    private static void DrawItemsTable(ulong id, List<SavedItem> items) =>
-        DrawItemsTable($"{id}", items);
-
-    private static void DrawItemsTable(string idPrefix, List<SavedItem> items)
+    private void DrawDetails()
     {
-        var itemSheet = ECommons.DalamudServices.Svc.Data.GetExcelSheet<Item>();
+        using var colors = ImRaii.PushColor(ImGuiCol.ScrollbarBg, Vector4.Zero).Push(ImGuiCol.ScrollbarGrab, Theme.Track).Push(ImGuiCol.ScrollbarGrabHovered, Theme.Hover);
+        using var child = ImRaii.Child(this.view.SelectedKey);
+        if (!child)
+            return;
 
-        var sortedItems = items.Select(item =>
+        var spacing = ImGui.GetStyle().ItemSpacing.Y;
+        if (!this.view.ShowsHistory)
+            ImGuiClip.ClippedDraw(this.view.Items, DrawItem, ItemHeight() + spacing);
+        else if (this.view.History.Length > 0)
+            ImGuiClip.ClippedDraw(this.view.History, DrawSnapshot, ImGui.GetTextLineHeight() + spacing);
+        else
+            ImGui.TextColored(Theme.Muted, "Your total is recorded here every hour, for 30 days.");
+    }
+
+    private void DrawSettings()
+    {
+        using var colors = Theme.ControlColors();
+        using var style = Theme.ControlStyle();
+        if (ImGui.Button("Refresh all prices"))
+            this.prices.RefreshAll();
+        ShowTooltip("Prices refresh by themselves once a day. This gets them all again now.");
+
+        this.Toggle("Debug trace", this.config.DebugTrace, v => this.config.DebugTrace = Diagnostics.Enabled = v, TraceTooltip);
+        this.Toggle("Show Support and Discord buttons", this.config.ShowHeaderLinks, v => this.config.ShowHeaderLinks = v, "Off: the header shows only the settings and close buttons.");
+        ImGuiHelpers.ScaledDummy(4);
+    }
+
+    private void Toggle(string label, bool value, Action<bool> set, string tooltip)
+    {
+        if (ImGui.Checkbox(label, ref value))
         {
-            lock (Plugin.Instance.Configuration.Lock)
-            {
-                var worldPrice = Plugin.Instance.Configuration.PriceCache.TryGetValue(item.ItemId, out var wp) ? wp : 0;
-                var dcPrice = Plugin.Instance.Configuration.DcPriceCache.TryGetValue(item.ItemId, out var dp) ? dp : 0;
-                var iconId = itemSheet?.GetRowOrDefault(item.ItemId)?.Icon ?? 0;
-                return new
-                {
-                    Item = item,
-                    IconId = iconId,
-                    WorldPrice = worldPrice,
-                    WorldTotal = worldPrice * item.Quantity,
-                    DcPrice = dcPrice,
-                    DcTotal = dcPrice * item.Quantity
-                };
-            }
-        }).OrderByDescending(x => x.WorldTotal).ToList();
-
-        ImGui.Indent(20f);
-        if (ImGui.BeginTable($"Items_{idPrefix}", 6,
-            ImGuiTableFlags.Borders | ImGuiTableFlags.RowBg | ImGuiTableFlags.SizingFixedFit))
-        {
-            ImGui.TableSetupColumn("Item Name", ImGuiTableColumnFlags.WidthStretch);
-            ImGui.TableSetupColumn("Qty");
-            ImGui.TableSetupColumn("World Price");
-            ImGui.TableSetupColumn("World Total");
-            ImGui.TableSetupColumn("DC Price");
-            ImGui.TableSetupColumn("DC Total");
-            ImGui.TableHeadersRow();
-
-            foreach (var entry in sortedItems)
-            {
-                ImGui.TableNextRow(ImGuiTableRowFlags.None, 36f);
-                ImGui.TableNextColumn();
-
-                if (entry.IconId > 0)
-                {
-                    var wrap = Plugin.TextureProvider
-                        .GetFromGameIcon(new GameIconLookup(entry.IconId))
-                        .GetWrapOrDefault();
-                    if (wrap != null)
-                    {
-                        ImGui.Image(wrap.Handle, new Vector2(32, 32));
-                        ImGui.SameLine();
-                    }
-                }
-
-                var label = entry.Item.IsHq ? $"{entry.Item.Name} (HQ)" : entry.Item.Name;
-                ImGui.SetCursorPosY(ImGui.GetCursorPosY() + (32f - ImGui.GetTextLineHeight()) / 2f);
-                ImGui.Text(label);
-
-                ImGui.TableNextColumn();
-                ImGui.Text($"{entry.Item.Quantity}");
-                ImGui.TableNextColumn();
-                ImGui.Text($"{entry.WorldPrice:N0}");
-                ImGui.TableNextColumn();
-                ImGui.Text($"{entry.WorldTotal:N0}");
-                ImGui.TableNextColumn();
-                ImGui.Text($"{entry.DcPrice:N0}");
-                ImGui.TableNextColumn();
-                ImGui.Text($"{entry.DcTotal:N0}");
-            }
-
-            ImGui.EndTable();
+            set(value);
+            this.config.Save();
         }
-        ImGui.Unindent(20f);
+
+        ShowTooltip(tooltip);
     }
 }
